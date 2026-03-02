@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AGENT_URL="${AGENT_URL:-http://127.0.0.1:38123/event}"
+PROJECT="${PROJECT:-}"
+
+if [ $# -lt 1 ]; then
+  echo "Usage: nr <command...>"
+  exit 2
+fi
+
+CMD="$*"
+
+start_ms=$(python3 - <<'PY'
+import time; print(int(time.time()*1000))
+PY
+)
+
+tmp="$(mktemp)"
+
+set +e
+bash -lc "$CMD" 2>&1 | tee "$tmp"
+code=${PIPESTATUS[0]}
+set -e
+
+end_ms=$(python3 - <<'PY'
+import time; print(int(time.time()*1000))
+PY
+)
+dur_ms=$((end_ms - start_ms))
+
+if [ "$code" -eq 0 ]; then
+  status="success"
+else
+  status="fail"
+fi
+
+log_tail=""
+if [ "$code" -ne 0 ]; then
+  log_tail="$(tail -n 20 "$tmp")"
+fi
+rm -f "$tmp" || true
+
+# Pass values via env to avoid quoting issues
+AGENT_URL="$AGENT_URL" PROJECT="$PROJECT" CMD="$CMD" STATUS="$status" CODE="$code" DUR_MS="$dur_ms" LOG_TAIL="$log_tail" \
+python3 - <<'PY' || true
+import os, json, time, urllib.request
+
+payload = {
+    "source": "cli",
+    "cmd": os.environ.get("CMD",""),
+    "status": os.environ.get("STATUS",""),
+    "exit_code": int(os.environ.get("CODE","0")),
+    "duration_ms": int(os.environ.get("DUR_MS","0")),
+    "timestamp": int(time.time()),
+}
+
+project = os.environ.get("PROJECT","").strip()
+if project:
+    payload["project"] = project
+
+log_tail = os.environ.get("LOG_TAIL","").strip()
+if log_tail:
+    payload["log_tail"] = log_tail
+
+data = json.dumps(payload).encode("utf-8")
+url = os.environ.get("AGENT_URL","http://127.0.0.1:38123/event")
+req = urllib.request.Request(url, data=data, headers={"Content-Type":"application/json"})
+try:
+    urllib.request.urlopen(req, timeout=2).read()
+except Exception:
+    # quiet by default; debug with NR_VERBOSE=1
+    if os.environ.get("NR_VERBOSE") == "1":
+        raise
+PY
+
+exit "$code"
+
+EOF
